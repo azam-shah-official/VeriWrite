@@ -24,7 +24,14 @@
     },
     "plugins": [
       "expo-secure-store",
-      "expo-sharing"
+      "expo-sharing",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "The app accesses your photos to allow submitting printed assignments.",
+          "cameraPermission": "The app accesses your camera to scan printed assignments."
+        }
+      ]
     ]
   }
 }

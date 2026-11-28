@@ -1136,6 +1136,11 @@ export default function StudentDashboard({ user, onLogout }) {
                 }
               }}
               onUploadSuccess={handleUploadSuccess}
+              onStartAnalysis={(assignment) => {
+                setIsUploadScreenOpen(false);
+                setActiveTab(TABS.PAPERS);
+                handleStartAnalysis(assignment, true);
+              }}
               onUnauthorized={onLogout}
               onUploadingChange={setIsUploadingInFlight}
             />

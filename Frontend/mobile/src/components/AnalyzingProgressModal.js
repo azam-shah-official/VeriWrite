@@ -87,6 +87,7 @@ export default function AnalyzingProgressModal({
       try {
         const response = await triggerWritingAnalysis(assignment.id, {
           forceReanalysis,
+          correctedText: assignment.extractedText || null,
           onUnauthorized: () => {
             if (timerRef.current) clearInterval(timerRef.current);
             if (stepIntervalRef.current) clearInterval(stepIntervalRef.current);

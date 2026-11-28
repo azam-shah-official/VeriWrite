@@ -253,11 +253,23 @@ export const fetchMyAssignments = async (options = {}) => {
 };
 
 export const triggerWritingAnalysis = async (assignmentId, options = {}) => {
-  const { forceReanalysis = false, ...restOptions } = options;
+  const { forceReanalysis = false, correctedText = null, ...restOptions } = options;
+  const body = { forceReanalysis };
+  if (typeof correctedText === "string" && correctedText.trim().length > 0) {
+    body.correctedText = correctedText.trim();
+  }
   return authenticatedRequest(ASSIGNMENT_ENDPOINTS.ANALYZE(assignmentId), {
     method: "POST",
-    body: { forceReanalysis },
+    body,
     ...restOptions,
+  });
+};
+
+export const updateAssignmentText = async (assignmentId, text, options = {}) => {
+  return authenticatedRequest(ASSIGNMENT_ENDPOINTS.UPDATE_TEXT(assignmentId), {
+    method: "PATCH",
+    body: { text },
+    ...options,
   });
 };
 

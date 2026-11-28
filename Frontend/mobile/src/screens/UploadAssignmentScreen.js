@@ -7,24 +7,76 @@ import {
   ScrollView,
   ActivityIndicator,
   StyleSheet,
+  Image,
 } from "react-native";
 import * as DocumentPicker from "expo-document-picker";
+import * as ImagePicker from "expo-image-picker";
+import * as FileSystem from "expo-file-system";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
 import { validatePickedDocument } from "../utils/fileValidation";
 import { ASSIGNMENT_ENDPOINTS } from "../config/api";
-import { authenticatedRequest, fetchTeacherSubjects } from "../utils/apiClient";
+import {
+  authenticatedRequest,
+  fetchTeacherSubjects,
+  updateAssignmentText,
+  triggerWritingAnalysis,
+} from "../utils/apiClient";
+import OcrTextReviewModal from "../components/OcrTextReviewModal";
 
 const ALLOWED_FORMAT_BADGES = ["PDF", "DOCX", "TXT", "JPG", "JPEG", "PNG"];
 const MAX_TITLE_LENGTH = 150;
 const MAX_COURSE_LENGTH = 100;
 const MAX_NOTES_LENGTH = 500;
 
+/**
+ * Normalizes assets returned by expo-image-picker for seamless compatibility
+ * with existing validatePickedDocument utility and file upload pipeline.
+ */
+const adaptImagePickerAsset = async (asset) => {
+  let uri = asset?.uri || "";
+  let size = typeof asset?.fileSize === "number" ? asset.fileSize : asset?.size;
+  let mimeType = asset?.mimeType || "";
+
+  if (!mimeType) {
+    if (uri.toLowerCase().endsWith(".png")) {
+      mimeType = "image/png";
+    } else {
+      mimeType = "image/jpeg";
+    }
+  }
+
+  let name = (asset?.fileName || asset?.name || "").trim();
+  if (!name) {
+    const ext = mimeType === "image/png" ? ".png" : ".jpg";
+    name = `printed_scan_${Date.now()}${ext}`;
+  }
+
+  if (typeof size !== "number" || size <= 0) {
+    try {
+      const fileInfo = await FileSystem.getInfoAsync(uri);
+      if (fileInfo && typeof fileInfo.size === "number" && fileInfo.size > 0) {
+        size = fileInfo.size;
+      }
+    } catch (_err) {
+      size = 1024 * 1024;
+    }
+  }
+
+  return {
+    uri,
+    name,
+    mimeType,
+    size: size || 1024 * 1024,
+  };
+};
+
 export default function UploadAssignmentScreen({
   onBack,
   onUploadSuccess,
   onUnauthorized,
   onUploadingChange,
+  onStartAnalysis,
 }) {
   const [assignmentTitle, setAssignmentTitle] = useState(
     "Neural Networks & Ethics in Modern Machine Learning"
@@ -47,6 +99,11 @@ export default function UploadAssignmentScreen({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [submitSuccess, setSubmitSuccess] = useState("");
+
+  // Printed Image OCR Text Review states
+  const [showOcrReviewModal, setShowOcrReviewModal] = useState(false);
+  const [ocrUploadedAssignment, setOcrUploadedAssignment] = useState(null);
+  const [ocrExtractedText, setOcrExtractedText] = useState("");
 
   // Fetch registered teachers from student's academic institution
   useEffect(() => {
@@ -186,6 +243,153 @@ export default function UploadAssignmentScreen({
     }
   };
 
+  const handleTakePhoto = async () => {
+    if (isPickingFile || isSubmitting) {
+      return;
+    }
+
+    setIsPickingFile(true);
+    setFileError("");
+    setSubmitError("");
+    setSubmitSuccess("");
+
+    try {
+      const permissionResult =
+        await ImagePicker.requestCameraPermissionsAsync();
+      if (!permissionResult.granted) {
+        setFileError(
+          "Camera permission is required to capture photos of printed documents. Please grant camera access in settings."
+        );
+        return;
+      }
+
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ["images"],
+        quality: 1,
+        allowsEditing: false,
+      });
+
+      if (result.canceled || !result.assets || result.assets.length === 0) {
+        return;
+      }
+
+      const asset = result.assets[0];
+      const adapted = await adaptImagePickerAsset(asset);
+      const validation = validatePickedDocument(adapted);
+
+      if (!validation.valid) {
+        setFileError(validation.error);
+        return;
+      }
+
+      setSelectedFile(validation.file);
+      setFileError("");
+      setSubmitError("");
+    } catch (_error) {
+      setFileError(
+        "Unable to access camera. Please check device camera permissions and try again."
+      );
+    } finally {
+      setIsPickingFile(false);
+    }
+  };
+
+  const handlePickFromGallery = async () => {
+    if (isPickingFile || isSubmitting) {
+      return;
+    }
+
+    setIsPickingFile(true);
+    setFileError("");
+    setSubmitError("");
+    setSubmitSuccess("");
+
+    try {
+      const permissionResult =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permissionResult.granted) {
+        setFileError(
+          "Photo library permission is required to select images. Please grant gallery access in settings."
+        );
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        quality: 1,
+        allowsMultipleSelection: false,
+      });
+
+      if (result.canceled || !result.assets || result.assets.length === 0) {
+        return;
+      }
+
+      const asset = result.assets[0];
+      const adapted = await adaptImagePickerAsset(asset);
+      const validation = validatePickedDocument(adapted);
+
+      if (!validation.valid) {
+        setFileError(validation.error);
+        return;
+      }
+
+      setSelectedFile(validation.file);
+      setFileError("");
+      setSubmitError("");
+    } catch (_error) {
+      setFileError(
+        "Unable to access photo gallery. Please check storage permissions and try again."
+      );
+    } finally {
+      setIsPickingFile(false);
+    }
+  };
+
+  const handleOcrSaveOnly = async (correctedText) => {
+    if (!ocrUploadedAssignment?.id) return;
+    const response = await updateAssignmentText(
+      ocrUploadedAssignment.id,
+      correctedText,
+      { onUnauthorized }
+    );
+    if (response.ok && response.data?.success) {
+      setShowOcrReviewModal(false);
+      if (typeof onUploadSuccess === "function") {
+        await onUploadSuccess(response.data?.assignment || ocrUploadedAssignment);
+      }
+    } else {
+      throw new Error(
+        response.data?.message || "Failed to save text corrections."
+      );
+    }
+  };
+
+  const handleOcrConfirmAndAnalyze = async (correctedText) => {
+    if (!ocrUploadedAssignment?.id) return;
+    setShowOcrReviewModal(false);
+    if (typeof onStartAnalysis === "function") {
+      onStartAnalysis({
+        ...ocrUploadedAssignment,
+        extractedText: correctedText,
+      });
+    } else {
+      const response = await triggerWritingAnalysis(ocrUploadedAssignment.id, {
+        forceReanalysis: true,
+        correctedText,
+        onUnauthorized,
+      });
+      if (response.ok && response.data?.success) {
+        if (typeof onUploadSuccess === "function") {
+          await onUploadSuccess(response.data?.assignment || ocrUploadedAssignment);
+        }
+      } else {
+        throw new Error(
+          response.data?.message || "Failed to analyze corrected text."
+        );
+      }
+    }
+  };
+
   const handleRemoveFile = () => {
     if (isSubmitting || isPickingFile) {
       return;
@@ -276,6 +480,24 @@ export default function UploadAssignmentScreen({
       });
 
       if (response.status === 201 && response.ok) {
+        const assignmentData = response.data?.assignment || {};
+        const isImage = isImageFile || assignmentData.fileCategory === "IMAGE";
+        const returnedExtractedText =
+          response.data?.extractedText ||
+          assignmentData.extractedText ||
+          "";
+
+        if (isImage) {
+          // Open OCR Text Review & Correction modal for image submissions
+          setOcrUploadedAssignment(assignmentData);
+          setOcrExtractedText(returnedExtractedText);
+          setShowOcrReviewModal(true);
+          setSubmitSuccess(
+            "Printed document uploaded and text extracted via OCR! Please review and verify below."
+          );
+          return;
+        }
+
         setSubmitSuccess(
           response.data?.message ||
             "Assignment uploaded and verified successfully! Redirecting to your Papers..."
@@ -351,12 +573,13 @@ export default function UploadAssignmentScreen({
   const selectedTeacher = teachers.find((t) => t.id === selectedTeacherId);
 
   return (
-    <ScrollView
-      className="flex-1"
-      contentContainerStyle={styles.scrollContent}
-      showsVerticalScrollIndicator={false}
-      keyboardShouldPersistTaps="handled"
-    >
+    <>
+      <ScrollView
+        className="flex-1"
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
       {/* Back Button + ANALYZE • VERIFY • TRUST Row */}
       <View className="flex-row items-center justify-between mb-3.5">
         <Pressable
@@ -657,37 +880,74 @@ export default function UploadAssignmentScreen({
         </Text>
 
         <Text className="text-[12px] leading-[17px] text-[#8E96B0] text-center mb-4 px-4">
-          Drag and drop your file here or browse{"\n"}files
+          Capture printed document photo, pick from gallery, or browse files
         </Text>
 
-        {/* Browse Device Button */}
-        <Pressable
-          onPress={handlePickDocument}
-          disabled={isPickingFile || isSubmitting}
-          className={`bg-[#1F2742] border border-[#2E3A5F] rounded-xl px-4 py-2.5 flex-row items-center justify-center ${
-            isPickingFile || isSubmitting ? "opacity-60" : "active:opacity-80"
-          }`}
-          accessibilityRole="button"
-          accessibilityLabel="Browse Device"
-        >
-          {isPickingFile ? (
-            <ActivityIndicator
-              size="small"
+        {/* 3 Upload Options: Camera, Gallery, Browse */}
+        <View className="flex-row items-center justify-center gap-2 w-full">
+          {/* Camera Button */}
+          <Pressable
+            onPress={handleTakePhoto}
+            disabled={isPickingFile || isSubmitting}
+            className={`flex-1 bg-[#1F2742] border border-[#2E3A5F] rounded-xl py-2.5 px-1 items-center justify-center ${
+              isPickingFile || isSubmitting ? "opacity-60" : "active:opacity-80"
+            }`}
+            accessibilityRole="button"
+            accessibilityLabel="Take Photo with Camera"
+          >
+            <Ionicons
+              name="camera-outline"
+              size={18}
               color="#38BDF8"
-              style={{ marginRight: 7 }}
+              style={{ marginBottom: 3 }}
             />
-          ) : (
+            <Text className="text-[11px] font-bold text-[#E2E8F0]">
+              Take Photo
+            </Text>
+          </Pressable>
+
+          {/* Gallery Button */}
+          <Pressable
+            onPress={handlePickFromGallery}
+            disabled={isPickingFile || isSubmitting}
+            className={`flex-1 bg-[#1F2742] border border-[#2E3A5F] rounded-xl py-2.5 px-1 items-center justify-center ${
+              isPickingFile || isSubmitting ? "opacity-60" : "active:opacity-80"
+            }`}
+            accessibilityRole="button"
+            accessibilityLabel="Pick from Gallery"
+          >
+            <Ionicons
+              name="images-outline"
+              size={18}
+              color="#38BDF8"
+              style={{ marginBottom: 3 }}
+            />
+            <Text className="text-[11px] font-bold text-[#E2E8F0]">
+              Gallery
+            </Text>
+          </Pressable>
+
+          {/* Browse Files Button */}
+          <Pressable
+            onPress={handlePickDocument}
+            disabled={isPickingFile || isSubmitting}
+            className={`flex-1 bg-[#1F2742] border border-[#2E3A5F] rounded-xl py-2.5 px-1 items-center justify-center ${
+              isPickingFile || isSubmitting ? "opacity-60" : "active:opacity-80"
+            }`}
+            accessibilityRole="button"
+            accessibilityLabel="Browse Device Files"
+          >
             <Ionicons
               name="folder-open-outline"
-              size={15}
+              size={18}
               color="#38BDF8"
-              style={{ marginRight: 7 }}
+              style={{ marginBottom: 3 }}
             />
-          )}
-          <Text className="text-[12.5px] font-bold text-[#E2E8F0]">
-            {isPickingFile ? "Opening Picker..." : "Browse Device"}
-          </Text>
-        </Pressable>
+            <Text className="text-[11px] font-bold text-[#E2E8F0]">
+              Browse Files
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       {/* File Validation Error Banner */}
@@ -722,13 +982,21 @@ export default function UploadAssignmentScreen({
       {/* Selected File Card */}
       {selectedFile ? (
         <View className="bg-[#12172A] border border-[#202842] rounded-2xl p-3.5 mb-3.5 flex-row items-center">
-          {/* Document / Image Icon Box */}
-          <View className="w-10 h-10 rounded-xl bg-[#0A1526] border border-[#16324F] items-center justify-center mr-3">
-            <Ionicons
-              name={isImageFile ? "image-outline" : "document-text-outline"}
-              size={18}
-              color="#38BDF8"
-            />
+          {/* Document / Image Thumbnail Box */}
+          <View className="w-10 h-10 rounded-xl bg-[#0A1526] border border-[#16324F] items-center justify-center mr-3 overflow-hidden">
+            {isImageFile && selectedFile?.uri ? (
+              <Image
+                source={{ uri: selectedFile.uri }}
+                style={{ width: 40, height: 40, borderRadius: 10 }}
+                resizeMode="cover"
+              />
+            ) : (
+              <Ionicons
+                name={isImageFile ? "image-outline" : "document-text-outline"}
+                size={18}
+                color="#38BDF8"
+              />
+            )}
           </View>
 
           {/* Original Filename, File Size in MB & File Type */}
@@ -933,7 +1201,23 @@ export default function UploadAssignmentScreen({
           256-BIT FORENSIC INTEGRITY GUARANTEED •{"\n"}ANALYZE • VERIFY • TRUST
         </Text>
       </View>
-    </ScrollView>
+      </ScrollView>
+
+      {/* Printed Image OCR Text Review & Correction Modal */}
+      <OcrTextReviewModal
+        visible={showOcrReviewModal}
+        assignment={ocrUploadedAssignment}
+        initialText={ocrExtractedText}
+        onClose={() => {
+          setShowOcrReviewModal(false);
+          if (typeof onUploadSuccess === "function" && ocrUploadedAssignment) {
+            onUploadSuccess(ocrUploadedAssignment);
+          }
+        }}
+        onSaveOnly={handleOcrSaveOnly}
+        onConfirmAndAnalyze={handleOcrConfirmAndAnalyze}
+      />
+    </>
   );
 }
 

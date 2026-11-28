@@ -9,6 +9,9 @@ import {
   assertValidEvidenceOffsets,
   validateAnalysisResultEvidence,
   EvidenceValidationError,
+  normalizeExtractedText,
+  validateExtractedText,
+  calculateTextStatistics,
 } from "../utils/textValidator.js";
 import {
   runAnalysisPipeline,
@@ -483,11 +486,7 @@ export const uploadAssignment = async (req, res) => {
       readingTimeMinutes: 0,
     };
 
-    if (fileCategory === "IMAGE") {
-      extractionStatus = "NotSupported";
-      extractedText = "";
-      extractionErrorCode = null;
-    } else if (["PDF", "DOCX", "TXT"].includes(fileCategory)) {
+    if (["PDF", "DOCX", "TXT", "IMAGE"].includes(fileCategory)) {
       try {
         const extraction = await extractTextFromFile(internalFilePath, {
           fileCategory,
@@ -505,7 +504,7 @@ export const uploadAssignment = async (req, res) => {
           readingTimeMinutes: extraction.stats?.readingTimeMinutes || 0,
         };
       } catch (extractErr) {
-        // Extraction failed (e.g. empty, corrupt, encrypted, scanned/image-only PDF).
+        // Extraction failed (e.g. empty, corrupt, encrypted, scanned/image-only PDF, unreadable image).
         // Preserve physical file for review; do not delete the file.
         extractionStatus = "Failed";
         extractionErrorCode =
@@ -590,7 +589,11 @@ export const uploadAssignment = async (req, res) => {
       course: safeAssignment.course,
       notes: safeAssignment.notes,
       institution: safeAssignment.institution,
-      assignment: safeAssignment,
+      extractedText: createdAssignment.extractedText || "",
+      assignment: {
+        ...safeAssignment,
+        extractedText: createdAssignment.extractedText || "",
+      },
     });
   } catch (error) {
     // Always delete the uploaded physical file if MongoDB persistence or any step fails
@@ -680,7 +683,32 @@ export const analyzeAssignment = async (req, res) => {
   const staleThreshold = new Date(Date.now() - STALE_LOCK_MS);
   const currentRunToken = crypto.randomUUID();
   const now = new Date();
-  const forceReanalysis = req.body?.forceReanalysis === true;
+
+  const rawCorrectedText = req.body?.correctedText;
+  const isCorrectingText =
+    typeof rawCorrectedText === "string" && rawCorrectedText.trim().length > 0;
+  const forceReanalysis = req.body?.forceReanalysis === true || isCorrectingText;
+
+  let normalizedCorrection = null;
+  if (isCorrectingText) {
+    try {
+      const normalizedText = normalizeExtractedText(rawCorrectedText);
+      const valResult = validateExtractedText(normalizedText);
+      if (!valResult.isValid) {
+        return res.status(400).json({
+          success: false,
+          message: valResult.error || "Invalid corrected document text.",
+        });
+      }
+      const stats = calculateTextStatistics(normalizedText);
+      normalizedCorrection = { normalizedText, stats };
+    } catch (valErr) {
+      return res.status(400).json({
+        success: false,
+        message: valErr?.message || "Invalid corrected document text.",
+      });
+    }
+  }
 
   try {
     // 1. Inspect existing assignment state for ownership & prerequisites
@@ -707,7 +735,7 @@ export const analyzeAssignment = async (req, res) => {
     }
 
     // 2. Check extraction status
-    if (existingAssignment.extractionStatus !== "Completed") {
+    if (existingAssignment.extractionStatus !== "Completed" && !isCorrectingText) {
       return res.status(400).json({
         success: false,
         message: `Cannot analyze assignment because document text extraction is '${existingAssignment.extractionStatus}'. Only 'Completed' extractions can be analyzed.`,
@@ -715,10 +743,11 @@ export const analyzeAssignment = async (req, res) => {
       });
     }
 
-    if (
-      !existingAssignment.extractedText ||
-      existingAssignment.extractedText.trim().length === 0
-    ) {
+    const textToAnalyze = isCorrectingText
+      ? normalizedCorrection.normalizedText
+      : existingAssignment.extractedText;
+
+    if (!textToAnalyze || textToAnalyze.trim().length === 0) {
       return res.status(400).json({
         success: false,
         message: "Assignment extracted text is missing or empty.",
@@ -745,23 +774,27 @@ export const analyzeAssignment = async (req, res) => {
     }
 
     // 4. Atomic lock acquisition
+    const lockFilter = {
+      _id: assignmentId,
+      student: req.user.id,
+      $or: [
+        { analysisStatus: { $ne: "Processing" } },
+        {
+          analysisStatus: "Processing",
+          $or: [
+            { analysisLockAcquiredAt: { $lt: staleThreshold } },
+            { analysisLockAcquiredAt: null },
+            { analysisLockAcquiredAt: { $exists: false } },
+          ],
+        },
+      ],
+    };
+    if (!isCorrectingText) {
+      lockFilter.extractionStatus = "Completed";
+    }
+
     const lockedAssignment = await Assignment.findOneAndUpdate(
-      {
-        _id: assignmentId,
-        student: req.user.id,
-        extractionStatus: "Completed",
-        $or: [
-          { analysisStatus: { $ne: "Processing" } },
-          {
-            analysisStatus: "Processing",
-            $or: [
-              { analysisLockAcquiredAt: { $lt: staleThreshold } },
-              { analysisLockAcquiredAt: null },
-              { analysisLockAcquiredAt: { $exists: false } },
-            ],
-          },
-        ],
-      },
+      lockFilter,
       {
         $set: {
           analysisStatus: "Processing",
@@ -787,11 +820,16 @@ export const analyzeAssignment = async (req, res) => {
     try {
       const currentRunCount = lockedAssignment.analysisResult?.runCount || 0;
       analysisResult = runAnalysisPipeline(
-        lockedAssignment.extractedText,
+        textToAnalyze,
         currentRunCount
       );
 
-      // Validate offsets and snippets against original extracted text
+      // Ensure in-memory document holds the exact analyzed text for evidence offset validation
+      if (isCorrectingText && normalizedCorrection) {
+        lockedAssignment.extractedText = textToAnalyze;
+      }
+
+      // Validate offsets and snippets against the exact analyzed text
       attachValidatedAnalysisResult(lockedAssignment, analysisResult);
     } catch (pipelineError) {
       // Failed during computation / validation -> conditional rollback matching currentRunToken
@@ -813,10 +851,13 @@ export const analyzeAssignment = async (req, res) => {
         }
       );
 
-      if (pipelineError instanceof AnalysisServiceError) {
+      if (
+        pipelineError instanceof AnalysisServiceError ||
+        pipelineError instanceof EvidenceValidationError
+      ) {
         return res.status(400).json({
           success: false,
-          code: pipelineError.code,
+          code: pipelineError.code || "INVALID_EVIDENCE_OFFSETS",
           message: pipelineError.message,
         });
       }
@@ -830,19 +871,35 @@ export const analyzeAssignment = async (req, res) => {
     }
 
     // 6. Conditional completion update matching currentRunToken
+    const updateSet = {
+      analysisStatus: "Completed",
+      analysisLockToken: null,
+      analysisLockAcquiredAt: null,
+      analysisResult,
+      summaryNote: "Writing analysis completed successfully.",
+    };
+
+    if (isCorrectingText && normalizedCorrection) {
+      updateSet.extractedText = normalizedCorrection.normalizedText;
+      updateSet.extractionStatus = "Completed";
+      updateSet.extractionErrorCode = null;
+      updateSet.wordCount = normalizedCorrection.stats.wordCount;
+      updateSet.characterCount = normalizedCorrection.stats.characterCount;
+      updateSet.characterCountWithoutSpaces =
+        normalizedCorrection.stats.characterCountWithoutSpaces;
+      updateSet.paragraphCount = normalizedCorrection.stats.paragraphCount;
+      updateSet.lineCount = normalizedCorrection.stats.lineCount;
+      updateSet.readingTimeMinutes =
+        normalizedCorrection.stats.readingTimeMinutes;
+    }
+
     const completedAssignment = await Assignment.findOneAndUpdate(
       {
         _id: assignmentId,
         analysisLockToken: currentRunToken,
       },
       {
-        $set: {
-          analysisStatus: "Completed",
-          analysisLockToken: null,
-          analysisLockAcquiredAt: null,
-          analysisResult,
-          summaryNote: "Writing analysis completed successfully.",
-        },
+        $set: updateSet,
       },
       { new: true }
     );
@@ -865,7 +922,11 @@ export const analyzeAssignment = async (req, res) => {
       assignmentId: safeAssignment.id,
       analysisStatus: safeAssignment.analysisStatus,
       analysisResult: safeAssignment.analysisResult,
-      assignment: safeAssignment,
+      extractedText: completedAssignment.extractedText || textToAnalyze,
+      assignment: {
+        ...safeAssignment,
+        extractedText: completedAssignment.extractedText || textToAnalyze,
+      },
     });
   } catch (_error) {
     // Unhandled exception recovery
@@ -890,6 +951,108 @@ export const analyzeAssignment = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Internal server error while executing writing analysis.",
+    });
+  }
+};
+
+/**
+ * PATCH /api/assignments/:id/text
+ * Protected endpoint for STUDENT role only.
+ * Allows the student author to inspect, correct, and update extracted document text (e.g. from OCR).
+ * Validates text structure, recalculates length statistics, and marks extraction Completed.
+ */
+export const updateAssignmentExtractedText = async (req, res) => {
+  const assignmentId = req.params?.id;
+
+  if (!mongoose.Types.ObjectId.isValid(assignmentId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid assignment ID format.",
+    });
+  }
+
+  if (!req.user || req.user.role !== "STUDENT" || !req.user.id) {
+    return res.status(403).json({
+      success: false,
+      message: "Access forbidden. Only students can modify assignment text.",
+    });
+  }
+
+  const rawText = req.body?.text;
+  if (typeof rawText !== "string" || rawText.trim().length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Text content is required and cannot be empty.",
+    });
+  }
+
+  try {
+    const existing = await Assignment.findOne({
+      _id: assignmentId,
+      student: req.user.id,
+    });
+
+    if (!existing) {
+      return res.status(404).json({
+        success: false,
+        message: "Assignment not found.",
+      });
+    }
+
+    if (existing.reviewStatus === "Completed") {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Cannot modify document text because faculty review has already been finalized.",
+      });
+    }
+
+    const normalizedText = normalizeExtractedText(rawText);
+    const valResult = validateExtractedText(normalizedText);
+    if (!valResult.isValid) {
+      return res.status(400).json({
+        success: false,
+        message: valResult.error || "Invalid document text.",
+      });
+    }
+    const stats = calculateTextStatistics(normalizedText);
+
+    existing.extractedText = normalizedText;
+    existing.extractionStatus = "Completed";
+    existing.extractionErrorCode = null;
+    existing.wordCount = stats.wordCount;
+    existing.characterCount = stats.characterCount;
+    existing.characterCountWithoutSpaces = stats.characterCountWithoutSpaces;
+    existing.paragraphCount = stats.paragraphCount;
+    existing.lineCount = stats.lineCount;
+    existing.readingTimeMinutes = stats.readingTimeMinutes;
+
+    // Reset analysis status to Pending if text was updated
+    if (existing.analysisStatus === "Completed") {
+      existing.analysisStatus = "Pending";
+      existing.summaryNote =
+        "Document text was corrected by student. Re-analysis required.";
+    }
+
+    await existing.save();
+
+    const safeAssignment = serializeAssignment(existing, {
+      requestingRole: "STUDENT",
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Extracted document text updated successfully.",
+      assignment: {
+        ...safeAssignment,
+        extractedText: existing.extractedText,
+      },
+      extractedText: existing.extractedText,
+    });
+  } catch (error) {
+    return res.status(400).json({
+      success: false,
+      message: error?.message || "Failed to update extracted text.",
     });
   }
 };

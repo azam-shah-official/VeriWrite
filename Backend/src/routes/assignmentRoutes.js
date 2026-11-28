@@ -10,6 +10,7 @@ import {
   getAssignmentReviewStatus,
   getAssignmentComments,
   getAssignmentAuditTrail,
+  updateAssignmentExtractedText,
 } from "../controllers/assignmentController.js";
 
 const router = express.Router();
@@ -35,6 +36,14 @@ router.post(
   protect,
   authorizeRoles("STUDENT"),
   analyzeAssignment
+);
+
+// PATCH /api/assignments/:id/text - Authenticated STUDENT only (allows correcting extracted OCR text)
+router.patch(
+  "/:id/text",
+  protect,
+  authorizeRoles("STUDENT"),
+  updateAssignmentExtractedText
 );
 
 // GET /api/assignments/:id/evidence - Authenticated users (student owner or teacher)

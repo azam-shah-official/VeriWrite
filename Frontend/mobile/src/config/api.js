@@ -23,6 +23,8 @@ export const ASSIGNMENT_ENDPOINTS = {
   TEACHERS: `${API_BASE_URL}/assignments/teachers`,
   ANALYZE: (id) =>
     `${API_BASE_URL}/assignments/${encodeURIComponent(id)}/analyze`,
+  UPDATE_TEXT: (id) =>
+    `${API_BASE_URL}/assignments/${encodeURIComponent(id)}/text`,
   EVIDENCE: (id) =>
     `${API_BASE_URL}/assignments/${encodeURIComponent(id)}/evidence`,
   REVIEW_STATUS: (id) =>

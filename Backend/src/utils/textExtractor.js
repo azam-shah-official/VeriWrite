@@ -25,6 +25,7 @@ import {
   normalizeExtractedText,
   validateExtractedText,
 } from "./textValidator.js";
+import { extractTextFromImage, OcrError } from "./ocrService.js";
 
 /**
  * Custom error class for text extraction failures.
@@ -377,13 +378,6 @@ export async function extractTextFromFile(filePath, options = {}) {
             : "UNKNOWN")
   ).toUpperCase();
 
-  if (category === "IMAGE") {
-    throw new TextExtractionError(
-      "Image files (JPEG/PNG) do not support direct text extraction. Machine-readable text submissions (PDF, DOCX, TXT) are required.",
-      "UNSUPPORTED_FORMAT"
-    );
-  }
-
   let extraction;
   switch (category) {
     case "PDF":
@@ -395,9 +389,23 @@ export async function extractTextFromFile(filePath, options = {}) {
     case "TXT":
       extraction = await extractTextFromTxt(safePath, options);
       break;
+    case "IMAGE":
+      try {
+        extraction = await extractTextFromImage(safePath, options);
+      } catch (ocrErr) {
+        if (ocrErr instanceof TextExtractionError) {
+          throw ocrErr;
+        }
+        throw new TextExtractionError(
+          ocrErr?.message || "Failed to extract text from image.",
+          ocrErr?.code || "OCR_EXTRACTION_FAILED",
+          ocrErr
+        );
+      }
+      break;
     default:
       throw new TextExtractionError(
-        `Unsupported document format (${ext || "unknown"}). Allowed formats are PDF, DOCX, and TXT.`,
+        `Unsupported document format (${ext || "unknown"}). Allowed formats are PDF, DOCX, TXT, and images (JPG, PNG).`,
         "UNSUPPORTED_FORMAT"
       );
   }
