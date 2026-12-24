@@ -18,26 +18,17 @@ export const getResetPasswordBaseDeepLink = () => {
 };
 
 export const getResetPasswordHttpRedirectUrl = (rawToken = "") => {
-  const baseDeepLink = getResetPasswordBaseDeepLink();
+  const backendPublicUrl = (process.env.BACKEND_PUBLIC_URL || "")
+    .trim()
+    .replace(/\/+$/, "");
+
   const cleanToken = String(rawToken || "").trim();
 
-  let host = "10.184.97.161";
-  try {
-    const parsedUrl = new URL(baseDeepLink);
-    if (parsedUrl.hostname) {
-      host = parsedUrl.hostname;
-    }
-  } catch (_err) {
-    const hostMatch = baseDeepLink.match(
-      /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/:?#]+)/
-    );
-    if (hostMatch && hostMatch[1]) {
-      host = hostMatch[1];
-    }
+  if (!backendPublicUrl) {
+    throw new Error("BACKEND_PUBLIC_URL is not configured.");
   }
 
-  const backendPort = Number(process.env.PORT) || 5000;
-  return `http://${host}:${backendPort}/api/auth/reset-password-link/${encodeURIComponent(
+  return `${backendPublicUrl}/api/auth/reset-password-link/${encodeURIComponent(
     cleanToken
   )}`;
 };
