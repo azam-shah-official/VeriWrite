@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "mobile",
+    "name": "VeriWrite",
     "slug": "mobile",
     "scheme": "veriwrite",
     "version": "1.0.0",
@@ -11,6 +11,10 @@
       "supportsTablet": true
     },
     "android": {
+      "package": "com.veriwrite.mobile",
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -31,7 +35,15 @@
           "photosPermission": "The app accesses your photos to allow submitting printed assignments.",
           "cameraPermission": "The app accesses your camera to scan printed assignments."
         }
-      ]
-    ]
+      ],
+      "expo-font",
+      "expo-status-bar"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "6acfb694-f5d4-49ce-86f1-385d2609dde3"
+      }
+    },
+    "owner": "atif_shah"
   }
 }
